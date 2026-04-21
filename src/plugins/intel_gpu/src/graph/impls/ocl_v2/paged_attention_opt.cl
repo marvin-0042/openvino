@@ -414,7 +414,14 @@ KERNEL(pa_sdpa_opt)(
 #endif
                 unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
                     const uint slm_idx = q_idx * SEQ_LEN_PARTITION_SIZE + local_data_idx;
-                    SOFTMAX_ACCUMULATOR_TYPE qk_new = TO_SOFTMAX_ACCUMULATOR_TYPE(slm_qk_vals[slm_idx]) / GET_VECTOR_ELEMENT(exp_sum, q_idx);
+                    // Guard against divide-by-zero when exp_sum underflows at long
+                    // context (FP16 softmax over many near-zero exp(qk) values).
+                    // Without this, qk_new becomes NaN which propagates to the LM
+                    // head and causes argmax to lock onto token 0 (<pad>).
+                    SOFTMAX_ACCUMULATOR_TYPE es = GET_VECTOR_ELEMENT(exp_sum, q_idx);
+                    SOFTMAX_ACCUMULATOR_TYPE qk_new = (es > SOFTMAX_ACCUMULATOR_VAL_ZERO)
+                        ? TO_SOFTMAX_ACCUMULATOR_TYPE(slm_qk_vals[slm_idx]) / es
+                        : SOFTMAX_ACCUMULATOR_VAL_ZERO;
                     slm_qk_vals[slm_idx] = qk_new;
                 }
             }
@@ -745,7 +752,13 @@ KERNEL(pa_sdpa_finalization_stage)(
                                         partition_num * V_HEAD_SIZE +
                                         head_size_idx;
             OUTPUT_TYPE out_val = tmp_out[tmp_out_offset];
-            acc += TO_SOFTMAX_ACCUMULATOR_TYPE(out_val) * TO_SOFTMAX_ACCUMULATOR_TYPE(sub_group_broadcast(exp_sum[partition_num / SUBGROUP_SIZE], partition_num % SUBGROUP_SIZE)) / TO_SOFTMAX_ACCUMULATOR_TYPE(global_sum);
+            // Guard against global_sum underflow at long context.
+            SOFTMAX_ACCUMULATOR_TYPE gs = TO_SOFTMAX_ACCUMULATOR_TYPE(global_sum);
+            SOFTMAX_ACCUMULATOR_TYPE es = TO_SOFTMAX_ACCUMULATOR_TYPE(
+                sub_group_broadcast(exp_sum[partition_num / SUBGROUP_SIZE], partition_num % SUBGROUP_SIZE));
+            if (gs > SOFTMAX_ACCUMULATOR_VAL_ZERO) {
+                acc += TO_SOFTMAX_ACCUMULATOR_TYPE(out_val) * es / gs;
+            }
         }
         const uint out_offset = seq_idx * (HEADS_NUM * V_HEAD_SIZE) +
                                 head_num_idx * V_HEAD_SIZE +
