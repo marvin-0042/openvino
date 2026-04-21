@@ -522,12 +522,17 @@ KERNEL(sdpa_opt)(
                 #endif
             }
 
-            // const SOFTMAX_ACCUMULATOR_TYPE inv_exp_sum = SOFTMAX_ACCUMULATOR_VAL_ONE / exp_sum[seq_idx];
+            // Guard against exp_sum == 0 (FP16 softmax underflow at long context).
+            // Unprotected divide emits NaN which propagates to LM head → argmax
+            // locks onto token 0 (<pad>).
             for (uint qk_idx = 0; qk_idx < qk_num_per_wi; qk_idx++) {
                 const uint local_data_idx = qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + lid;
                 if (local_data_idx < partition_seq_len) {
                     for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
-                        SOFTMAX_ACCUMULATOR_TYPE qk_new = TO_SOFTMAX_ACCUMULATOR_TYPE(qk_local[seq_idx * SEQ_LEN_PARTITION_SIZE + local_data_idx]) / exp_sum[seq_idx];
+                        const SOFTMAX_ACCUMULATOR_TYPE es = exp_sum[seq_idx];
+                        SOFTMAX_ACCUMULATOR_TYPE qk_new = (es > SOFTMAX_ACCUMULATOR_VAL_ZERO)
+                            ? TO_SOFTMAX_ACCUMULATOR_TYPE(qk_local[seq_idx * SEQ_LEN_PARTITION_SIZE + local_data_idx]) / es
+                            : SOFTMAX_ACCUMULATOR_VAL_ZERO;
                         qk_local[seq_idx * SEQ_LEN_PARTITION_SIZE + local_data_idx] = TO_OUTPUT_TYPE(qk_new);
                     }
                 }
@@ -1518,7 +1523,10 @@ KERNEL(sdpa_opt)(
             }
 
             for (uint i = 0; i < TARGET_SEQ_LEN_BLOCK_SIZE; i++) {
-                qk_acc[i] = qk_acc[i] / exp_sum_new;
+                // Guard against exp_sum_new underflow at long context
+                qk_acc[i] = (exp_sum_new > SOFTMAX_ACCUMULATOR_VAL_ZERO)
+                    ? (qk_acc[i] / exp_sum_new)
+                    : INPUT0_VAL_ZERO;
             }
 
             if (sgid == 0) {
@@ -2100,7 +2108,11 @@ KERNEL(sdpa_opt_finalization_stage)(
                             target_seq_idx * (V_HEAD_SIZE) +
                             local_id;
 
-    output[out_offset] = TO_OUTPUT_TYPE(acc) / TO_OUTPUT_TYPE(global_exp_sum);
+    // Guard against global_exp_sum underflow — produces NaN at LM head
+    // otherwise, collapsing greedy decode to argmax(<pad>).
+    output[out_offset] = (global_exp_sum > SOFTMAX_ACCUMULATOR_VAL_ZERO)
+        ? (TO_OUTPUT_TYPE(acc) / TO_OUTPUT_TYPE(global_exp_sum))
+        : (OUTPUT_TYPE)0;
 }
 
 #endif
