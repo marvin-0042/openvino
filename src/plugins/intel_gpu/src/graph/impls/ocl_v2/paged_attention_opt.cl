@@ -361,7 +361,16 @@ KERNEL(pa_sdpa_opt)(
             // TODO: const uint global_data_idx = partition_idx * SEQ_LEN_PARTITION_SIZE + local_data_idx
             const uint global_data_idx = partition_idx * SEQ_LEN_PARTITION_SIZE + qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + sgid * SUBGROUP_SIZE + sglid;
 
-#if SEQ_LEN_PARTITION_SIZE % SUBGROUPS_PER_WG * SUBGROUP_SIZE == 0
+// BUG B FIX 2026-04-22: operator precedence. `A % B * C` parses as `(A % B) * C`,
+// so the test was `(SEQ_LEN_PARTITION_SIZE % SUBGROUPS_PER_WG) * SUBGROUP_SIZE == 0`,
+// which is TRUE whenever SUBGROUPS_PER_WG divides SEQ_LEN_PARTITION_SIZE. Intent is
+// to check whether one iteration's lane fan-out exactly covers the partition; for
+// Gemma-4 full-attn 256 % (32*16) = 256, so the correct check is FALSE and the
+// stricter guard is required. Without parentheses, the permissive branch ran and
+// lanes with local_data_idx >= SEQ_LEN_PARTITION_SIZE wrote into the adjacent
+// q_idx's slm_qk_vals region, silently corrupting q_idx=1..3 softmax state for the
+// GQA-fused (HEADS_PER_WI > 1) dispatch at decode.
+#if SEQ_LEN_PARTITION_SIZE % (SUBGROUPS_PER_WG * SUBGROUP_SIZE) == 0
             if (global_data_idx < seq_len) {
 #else
             if (global_data_idx < seq_len && local_data_idx < SEQ_LEN_PARTITION_SIZE) {
@@ -407,7 +416,16 @@ KERNEL(pa_sdpa_opt)(
             const uint local_data_idx = qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + sgid * SUBGROUP_SIZE + sglid;
             const uint global_data_idx = partition_idx * SEQ_LEN_PARTITION_SIZE + qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + sgid * SUBGROUP_SIZE + sglid;
 
-#if SEQ_LEN_PARTITION_SIZE % SUBGROUPS_PER_WG * SUBGROUP_SIZE == 0
+// BUG B FIX 2026-04-22: operator precedence. `A % B * C` parses as `(A % B) * C`,
+// so the test was `(SEQ_LEN_PARTITION_SIZE % SUBGROUPS_PER_WG) * SUBGROUP_SIZE == 0`,
+// which is TRUE whenever SUBGROUPS_PER_WG divides SEQ_LEN_PARTITION_SIZE. Intent is
+// to check whether one iteration's lane fan-out exactly covers the partition; for
+// Gemma-4 full-attn 256 % (32*16) = 256, so the correct check is FALSE and the
+// stricter guard is required. Without parentheses, the permissive branch ran and
+// lanes with local_data_idx >= SEQ_LEN_PARTITION_SIZE wrote into the adjacent
+// q_idx's slm_qk_vals region, silently corrupting q_idx=1..3 softmax state for the
+// GQA-fused (HEADS_PER_WI > 1) dispatch at decode.
+#if SEQ_LEN_PARTITION_SIZE % (SUBGROUPS_PER_WG * SUBGROUP_SIZE) == 0
             if (global_data_idx < seq_len) {
 #else
             if (global_data_idx < seq_len && local_data_idx < SEQ_LEN_PARTITION_SIZE) {
